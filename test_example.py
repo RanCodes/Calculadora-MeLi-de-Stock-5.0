@@ -1,8 +1,18 @@
-import pandas as pd
 import io
 from math import isclose
-from openpyxl import load_workbook
-from data_processor import leer_ml, leer_odoo, unir_y_validar, calcular, preparar_resultado_final, exportar_excel
+from unittest.mock import patch
+
+import pandas as pd
+from openpyxl import Workbook, load_workbook
+
+from data_processor import (
+    leer_ml,
+    leer_odoo,
+    unir_y_validar,
+    calcular,
+    preparar_resultado_final,
+    exportar_excel,
+)
 from utils import calcular_precio_publicacion_ml
 
 def crear_datos_ejemplo():
@@ -71,6 +81,77 @@ def preparar_df_para_calculo():
     df_odoo['tax_pct'] = df_odoo['Impuestos del cliente'].apply(extract_tax_percentage)
 
     return unir_y_validar(df_ml, df_odoo)
+
+
+def _build_ml_excel_bytes(rows):
+    headers = [
+        'ITEM_ID',
+        'VARIATION_ID',
+        'SKU',
+        'TITLE',
+        'QUANTITY',
+        'PRICE',
+        'CURRENCY_ID',
+        'FEE_PER_SALE_MARKETPLACE_V2',
+        'COST_OF_FINANCING_MARKETPLACE',
+        'LISTING_TYPE_V3',
+        'SHIPPING_METHOD ',
+    ]
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'Hoja1'
+    ws.append(headers)
+    for row in rows:
+        ws.append(row)
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
+def test_leer_ml_detects_formulas_and_converts_to_values():
+    formula_rows = [
+        [
+            'MLA123',
+            None,
+            'SKU123',
+            'Producto de prueba',
+            '=@[qty]',
+            '=@[price]',
+            '$',
+            '=@[fee] + 0',
+            '=@[financing] + 0',
+            'gold_special',
+            'Mercado Envíos por mi cuenta',
+        ]
+    ]
+    value_rows = [
+        [
+            'MLA123',
+            None,
+            'SKU123',
+            'Producto de prueba',
+            25,
+            1999.99,
+            '$',
+            '14.50% + $1095.00',
+            '4.00%',
+            'gold_special',
+            'Mercado Envíos por mi cuenta',
+        ]
+    ]
+
+    formula_bytes = _build_ml_excel_bytes(formula_rows)
+    values_bytes = _build_ml_excel_bytes(value_rows)
+
+    with patch('data_processor._convert_ml_workbook_to_values', return_value=values_bytes) as mocked:
+        df_result = leer_ml(io.BytesIO(formula_bytes))
+
+    assert mocked.called, "Se esperaba que se convirtiera el workbook a valores."
+    assert not df_result.empty
+    assert df_result.loc[0, 'SKU'] == 'SKU123'
+    assert df_result.loc[0, 'PRICE'] == 1999.99
+    assert df_result.loc[0, 'QUANTITY'] == 25
 
 def test_procesamiento():
     """
