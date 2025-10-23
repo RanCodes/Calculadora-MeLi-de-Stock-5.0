@@ -1,6 +1,11 @@
 import unicodedata
+from io import BytesIO
+from pathlib import Path
+from typing import Iterable, Union
 
 import pandas as pd
+from openpyxl import load_workbook
+
 from utils import (
     parse_fee_combo,
     parse_pct,
@@ -11,39 +16,120 @@ from utils import (
     calcular_precio_publicacion_ml,
 )
 
-def leer_ml(file_path_or_buffer) -> pd.DataFrame:
-    """
-    Lee el archivo Excel de MercadoLibre y lo limpia.
 
-    Args:
-        file_path_or_buffer: Ruta al archivo o buffer de bytes
+ExcelInput = Union[str, BytesIO, Path]
 
-    Returns:
-        DataFrame limpio con datos válidos de ML
-    """
+
+def _read_file_bytes(file_path_or_buffer: ExcelInput) -> bytes:
+    """Return the bytes of an Excel file regardless of the input type."""
+
+    if isinstance(file_path_or_buffer, (str, Path)):
+        return Path(file_path_or_buffer).read_bytes()
+
+    if hasattr(file_path_or_buffer, "getbuffer"):
+        data = bytes(file_path_or_buffer.getbuffer())
+    elif hasattr(file_path_or_buffer, "read"):
+        data = file_path_or_buffer.read()
+    else:
+        raise TypeError(
+            "Tipo de entrada no soportado. Proporciona una ruta o un buffer de bytes."
+        )
+
+    if hasattr(file_path_or_buffer, "seek"):
+        file_path_or_buffer.seek(0)
+
+    return data
+
+
+def _read_ml_dataframe(excel_bytes: bytes) -> pd.DataFrame:
+    """Read the MercadoLibre worksheet from raw bytes and return a DataFrame."""
+
+    buffer = BytesIO(excel_bytes)
     try:
-        # Intentar leer la hoja "Hoja1"
-        try:
-            df = pd.read_excel(file_path_or_buffer, sheet_name='Hoja1')
-        except ValueError:
-            # Si no existe "Hoja1", usar la primera hoja
-            df = pd.read_excel(file_path_or_buffer, sheet_name=0)
+        df = pd.read_excel(buffer, sheet_name="Hoja1")
+    except ValueError:
+        buffer.seek(0)
+        df = pd.read_excel(buffer, sheet_name=0)
+    return df
 
-        # Validar estructura
-        is_valid, error_msg = validate_excel_structure(df, 'ml')
-        if not is_valid:
-            raise ValueError(f"Error en estructura ML: {error_msg}")
+
+def _df_contains_formulas(df: pd.DataFrame, columns: Iterable[str]) -> bool:
+    """Return True if any of the specified columns contain Excel formulas."""
+
+    for column in columns:
+        if column not in df.columns:
+            continue
+        serie = df[column].dropna()
+        if serie.empty:
+            continue
+        if serie.astype(str).str.strip().str.startswith("=").any():
+            return True
+    return False
+
+
+def _convert_ml_workbook_to_values(excel_bytes: bytes) -> bytes:
+    """Return a copy of the workbook with formulas replaced by their cached values."""
+
+    # Abrimos dos workbooks: uno con fórmulas y otro que expone los valores cacheados
+    wb_formulas = load_workbook(BytesIO(excel_bytes), data_only=False)
+    wb_values = load_workbook(BytesIO(excel_bytes), data_only=True)
+
+    for sheet in wb_formulas.worksheets:
+        if sheet.title not in wb_values.sheetnames:
+            continue
+        values_sheet = wb_values[sheet.title]
+        for row in sheet.iter_rows():
+            for cell in row:
+                value_cell = values_sheet[cell.coordinate]
+                cell.value = value_cell.value
+
+    output = BytesIO()
+    wb_formulas.save(output)
+    output.seek(0)
+    return output.getvalue()
+
+def leer_ml(file_path_or_buffer) -> pd.DataFrame:
+    """Lee el Excel original de MercadoLibre asegurando que las fórmulas se conviertan en valores."""
+
+    try:
+        raw_bytes = _read_file_bytes(file_path_or_buffer)
+
+        # Primer intento: leer directamente
+        df = _read_ml_dataframe(raw_bytes)
+        is_valid, error_msg = validate_excel_structure(df, "ml")
+        needs_conversion = not is_valid
+
+        if not needs_conversion:
+            formula_columns = [
+                "PRICE",
+                "QUANTITY",
+                "FEE_PER_SALE_MARKETPLACE_V2",
+                "COST_OF_FINANCING_MARKETPLACE",
+            ]
+            needs_conversion = _df_contains_formulas(df, formula_columns)
+
+        if needs_conversion:
+            df = _read_ml_dataframe(_convert_ml_workbook_to_values(raw_bytes))
+            is_valid, error_msg = validate_excel_structure(df, "ml")
+            if not is_valid:
+                raise ValueError(f"Error en estructura ML: {error_msg}")
 
         # Limpiar datos
         df_clean = clean_ml_data(df)
 
         # Parsear campos específicos
-        df_clean['fee_pct'], df_clean['fee_fixed'] = zip(*df_clean['FEE_PER_SALE_MARKETPLACE_V2'].apply(parse_fee_combo))
-        df_clean['financing_pct'] = df_clean['COST_OF_FINANCING_MARKETPLACE'].apply(parse_pct)
+        df_clean["fee_pct"], df_clean["fee_fixed"] = zip(
+            *df_clean["FEE_PER_SALE_MARKETPLACE_V2"].apply(parse_fee_combo)
+        )
+        df_clean["financing_pct"] = df_clean[
+            "COST_OF_FINANCING_MARKETPLACE"
+        ].apply(parse_pct)
 
         # Convertir tipos de datos
-        df_clean['PRICE'] = df_clean['PRICE'].apply(parse_money)
-        df_clean['QUANTITY'] = pd.to_numeric(df_clean['QUANTITY'], errors='coerce').fillna(0)
+        df_clean["PRICE"] = df_clean["PRICE"].apply(parse_money)
+        df_clean["QUANTITY"] = pd.to_numeric(
+            df_clean["QUANTITY"], errors="coerce"
+        ).fillna(0)
 
         return df_clean
 
